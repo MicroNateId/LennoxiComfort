@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import replace
-from datetime import timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 import logging
 import time
 from typing import Any
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
@@ -46,8 +47,64 @@ PENDING_TIMEOUT = 90.0
 AUTH_FAILURES_BEFORE_REAUTH = 3
 
 
+# The cloud shows a change at once, but the thermostat only gets it some time later:
+# a change sent 17 s after another was lost on a real thermostat, and one picked up
+# after about 35 s. So wait this long between changes, or until the last is confirmed.
+WRITE_GAP = 45.0
+# How often to look again while waiting for that, or for contact to return.
+WAIT_STEP = 10.0
+CONTACT_RETRIES = 2
+# How long after a change the thermostat may still report the old values.
+CHANGE_GRACE = 90.0
+# How long to wait for any report from the thermostat after a change.
+CHANGE_TIMEOUT = 600.0
+
+CHANGE_WAITING = "waiting"
+CHANGE_CONFIRMED = "confirmed"
+CHANGE_NOT_APPLIED = "not applied"
+CHANGE_NOT_CONFIRMED = "not confirmed"
+
+FIELD_NAMES = {
+    "heat_set_point": "heat temperature",
+    "cool_set_point": "cool temperature",
+    "fan_mode": "fan mode",
+    "op_mode": "heat/cool mode",
+    "away_mode": "away mode",
+    "program_schedule_mode": "program",
+    "program_schedule_selection": "program",
+}
+
+
 def _now() -> float:
     return time.monotonic()
+
+
+async def _sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+@dataclass
+class _Change:
+    """A change the thermostat has not confirmed yet."""
+
+    expected: dict[str, Any]
+    written: float
+    # Report stamp seen right after the write. The cloud sets it itself on a write,
+    # so only a later one comes from the thermostat.
+    baseline: datetime | None = None
+
+    def missing(self, status: ZoneStatus) -> list[str]:
+        """Return the names of the values the status does not show."""
+        names = []
+        for field, value in self.expected.items():
+            actual = getattr(status, field)
+            if field.endswith("set_point"):
+                same = abs(actual - value) <= 0.5  # the thermostat may round
+            else:
+                same = actual == value
+            if not same and FIELD_NAMES[field] not in names:
+                names.append(FIELD_NAMES[field])
+        return names
 
 
 class LennoxCoordinator(DataUpdateCoordinator[dict[int, ZoneStatus]]):
@@ -82,6 +139,12 @@ class LennoxCoordinator(DataUpdateCoordinator[dict[int, ZoneStatus]]):
         # Held while settings are read, changed and written back, because every write
         # sends the full settings and would undo another write running alongside it.
         self.write_lock = asyncio.Lock()
+        self._last_write: float | None = None
+        # Newest request per zone and kind of change; older waiting ones are dropped.
+        self._newest: dict[tuple[int, str], object] = {}
+        self._changes: dict[int, _Change] = {}
+        # Outcome of the last change per zone, for the climate entity.
+        self.change_status: dict[int, str] = {}
 
     async def _async_update_data(self) -> dict[int, ZoneStatus]:
         try:
@@ -99,6 +162,7 @@ class LennoxCoordinator(DataUpdateCoordinator[dict[int, ZoneStatus]]):
         self._auth_failures = 0
         self._log_connection_changes(zones)
         self._count_bad_polls(zones)
+        self._check_changes(zones)
         return {zone.zone: zone for zone in self._overlay_pending(zones)}
 
     async def async_read_before_write(self) -> None:
@@ -107,36 +171,174 @@ class LennoxCoordinator(DataUpdateCoordinator[dict[int, ZoneStatus]]):
         Raises LennoxICloudError. Not counted as a poll for the connection status.
         """
         zones = await self.client.async_get_status(self.system.gateway_sn)
+        self._check_changes(zones)
         self.async_set_updated_data(
             {zone.zone: zone for zone in self._overlay_pending(zones)}
         )
 
     @asynccontextmanager
-    async def current_settings(self, zone: int) -> AsyncIterator[ZoneStatus]:
+    async def current_settings(
+        self, zone: int, kind: str
+    ) -> AsyncIterator[ZoneStatus | None]:
         """Read the settings afresh and keep other writes out until this one is done.
 
         The cloud expects the full settings on every write, so writing from the last
         poll could undo a change made at the thermostat since then.
+
+        Yields None if a newer change of the same kind came in while this one was
+        waiting its turn: there is nothing left to do then.
         """
+        key, request = (zone, kind), object()
+        self._newest[key] = request
         async with self.write_lock:
-            try:
-                await self.async_read_before_write()
-            except LennoxICloudError as err:
-                raise HomeAssistantError(
-                    f"Nothing was changed: could not read the current settings: {err}"
-                ) from err
-            if zone not in self.data:
+            while self._newest[key] is request and self._gap_left(zone) > 0:
+                await _sleep(min(WAIT_STEP, self._gap_left(zone)))
+                await self._async_read_or_refuse()
+            if self._newest[key] is not request:
+                yield None
+                return
+            yield await self._async_status_in_contact(zone)
+
+    def _gap_left(self, zone: int) -> float:
+        """Return how long to wait before the next write."""
+        if self._last_write is None:
+            return 0
+        if zone not in self._changes and self.change_status.get(zone) == CHANGE_CONFIRMED:
+            return 0
+        return self._last_write + WRITE_GAP - _now()
+
+    async def _async_read_or_refuse(self, refusal: str = "Nothing was changed") -> None:
+        try:
+            await self.async_read_before_write()
+        except LennoxICloudError as err:
+            raise HomeAssistantError(
+                f"{refusal}: could not read the current settings: {err}"
+            ) from err
+
+    async def _async_status_in_contact(
+        self, zone: int, refusal: str = "Nothing was changed"
+    ) -> ZoneStatus:
+        """Return fresh settings, or refuse if the cloud cannot reach the thermostat.
+
+        The cloud accepts changes without contact and shows them as done, but they
+        can get lost. A single bad reading is common, so look again first.
+        """
+        for attempt in range(CONTACT_RETRIES + 1):
+            if attempt:
+                await _sleep(WAIT_STEP)
+            await self._async_read_or_refuse(refusal)
+            status = self.data.get(zone)
+            if status is None:
                 raise HomeAssistantError("Thermostat data is not available")
-            yield self.data[zone]
+            if status.connection_status in (None, "GOOD"):
+                return status
+        raise HomeAssistantError(f"{refusal}: Lennox has lost contact with the thermostat")
+
+    @asynccontextmanager
+    async def _writing(self) -> AsyncIterator[None]:
+        """Note the time of a write, also of a failed one: it may have arrived."""
+        try:
+            yield
+        finally:
+            self._last_write = _now()
+
+    async def async_write_settings(self, status: ZoneStatus, **changes: Any) -> None:
+        """Send set points and modes. The caller holds the write lock."""
+        sent = {
+            "heat_set_point": status.heat_set_point,
+            "cool_set_point": status.cool_set_point,
+            "fan_mode": status.fan_mode,
+            "op_mode": status.op_mode,
+            **changes,
+        }
+        try:
+            async with self._writing():
+                await self.client.async_set_tstat(
+                    status.gateway_sn,
+                    status.zone,
+                    temperature_units=status.temperature_units,
+                    **sent,
+                )
+        except LennoxICloudError as err:
+            raise HomeAssistantError(f"Could not update thermostat: {err}") from err
+        self.apply_changes([status.zone], **changes)
+        # Earlier changes that are still open were sent along, with today's values.
+        earlier = self._changes.get(status.zone)
+        expected = {
+            field: sent.get(field, value)
+            for field, value in (earlier.expected if earlier else {}).items()
+        }
+        await self._async_track([status.zone], {**expected, **changes})
+
+    async def _async_track(self, zones: Iterable[int], expected: dict[str, Any]) -> None:
+        """Watch whether the thermostat takes over a change that was just written."""
+        for zone in list(zones):
+            if self.data[zone].last_reported is None:
+                continue  # without report times nothing can be confirmed
+            self._changes[zone] = _Change(dict(expected), _now())
+            self.change_status[zone] = CHANGE_WAITING
+        try:
+            await self.async_read_before_write()  # sets the baseline
+        except LennoxICloudError:
+            self.async_update_listeners()  # the next poll sets it
+
+    def _check_changes(self, zones: list[ZoneStatus]) -> None:
+        """Compare what the thermostat reports with the changes that were written."""
+        for status in zones:
+            change = self._changes.get(status.zone)
+            if change is None or status.last_reported is None:
+                continue
+            if change.baseline is None:
+                change.baseline = status.last_reported
+                continue
+            age = _now() - change.written
+            reported = (
+                status.connection_status in (None, "GOOD")
+                and status.last_reported > change.baseline
+            )
+            missing = change.missing(status)
+            if reported and not missing:
+                self._finish_change(status.zone, CHANGE_CONFIRMED, None)
+            elif reported and age >= CHANGE_GRACE:
+                self._finish_change(
+                    status.zone,
+                    CHANGE_NOT_APPLIED,
+                    f"The thermostat did not keep the last change ({', '.join(missing)}). "
+                    "It may have been lost, or changed since at the thermostat or by its "
+                    "program. It was not sent again.",
+                )
+            elif age >= CHANGE_TIMEOUT:
+                self._finish_change(
+                    status.zone,
+                    CHANGE_NOT_CONFIRMED,
+                    "The thermostat has not reported since the last change, so it may "
+                    "not have received it. It was not sent again.",
+                )
+
+    def _finish_change(self, zone: int, outcome: str, warning: str | None) -> None:
+        del self._changes[zone]
+        self.change_status[zone] = outcome
+        note = f"{DOMAIN}_change_{self.config_entry.entry_id}_{self.system.index}z{zone}"
+        if warning is None:
+            persistent_notification.async_dismiss(self.hass, note)
+            return
+        # What was written is no longer the best guess: show what the cloud says.
+        self._pending.pop(zone, None)
+        _LOGGER.warning("System %s zone %s: %s", self.system.index, zone, warning)
+        persistent_notification.async_create(
+            self.hass, warning, title="Lennox thermostat", notification_id=note
+        )
 
     async def async_set_away(self, away: bool) -> None:
         """Turn away mode on or off. The caller holds the write lock."""
         try:
-            await self.client.async_set_away(self.system.gateway_sn, away)
+            async with self._writing():
+                await self.client.async_set_away(self.system.gateway_sn, away)
         except LennoxICloudError as err:
             raise HomeAssistantError(f"Could not set away mode: {err}") from err
         # Away mode is a property of the whole system, not of one zone.
         self.apply_changes(self.data, away_mode=int(away))
+        await self._async_track(self.data, {"away_mode": int(away)})
 
     async def async_run_program(self, status: ZoneStatus, name: str) -> None:
         """Run a program by name, ending away mode. The caller holds the write lock."""
@@ -158,6 +360,12 @@ class LennoxCoordinator(DataUpdateCoordinator[dict[int, ZoneStatus]]):
         )
         if status.away_mode:
             await self.async_set_away(False)
+            while (left := self._gap_left(status.zone)) > 0:
+                await _sleep(min(WAIT_STEP, left))
+                await self._async_read_or_refuse("Away was ended, but the program not changed")
+            status = await self._async_status_in_contact(
+                status.zone, "Away was ended, but the program not changed"
+            )
         await self._async_write_program(
             status,
             program_schedule_mode=PROGRAM_MODE_ON,
@@ -213,20 +421,25 @@ class LennoxCoordinator(DataUpdateCoordinator[dict[int, ZoneStatus]]):
 
     async def _async_write_program(self, status: ZoneStatus, **values: Any) -> None:
         try:
-            await self.client.async_set_program(
-                status.gateway_sn,
-                status.zone,
-                program_mode=values["program_schedule_mode"],
-                program=values["program_schedule_selection"],
-                heat_set_point=values["heat_set_point"],
-                cool_set_point=values["cool_set_point"],
-                fan_mode=values["fan_mode"],
-                op_mode=status.op_mode,
-                temperature_units=status.temperature_units,
-            )
+            async with self._writing():
+                await self.client.async_set_program(
+                    status.gateway_sn,
+                    status.zone,
+                    program_mode=values["program_schedule_mode"],
+                    program=values["program_schedule_selection"],
+                    heat_set_point=values["heat_set_point"],
+                    cool_set_point=values["cool_set_point"],
+                    fan_mode=values["fan_mode"],
+                    op_mode=status.op_mode,
+                    temperature_units=status.temperature_units,
+                )
         except LennoxICloudError as err:
             raise HomeAssistantError(f"Could not change the program: {err}") from err
         self.apply_changes([status.zone], **values)
+        if values["program_schedule_mode"] == PROGRAM_MODE_ON:
+            # The period that is running may have other values than the cloud lists.
+            values = {k: v for k, v in values.items() if k.startswith("program_")}
+        await self._async_track([status.zone], values)
 
     def _overlay_pending(self, zones: list[ZoneStatus]) -> list[ZoneStatus]:
         """Keep values we wrote until the cloud confirms them (or they expire).

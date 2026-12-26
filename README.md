@@ -62,6 +62,16 @@ Fixed safety limits apply on top of that, whatever the thermostat, the options o
 sent with heat below 40 F or above 80 F, or cool below 60 F or above 90 F. Every change sends both set points, so if one
 was set outside these limits at the thermostat, other changes such as the fan mode are refused until it is back inside.
 
+### Making sure changes arrive
+The cloud shows a change at once, even if the thermostat never gets it. So:
+
+- Changes are refused while the cloud has no contact with the thermostat.
+- Changes are sent at least 45 seconds apart, or as soon as the thermostat has confirmed the previous one. A newer change
+  of the same kind replaces one that is still waiting.
+- The climate entity's `last_change` attribute is `waiting` until the thermostat itself reports, then `confirmed`.
+- If the thermostat reports other values after 90 seconds, or nothing for 10 minutes, a notification says so. The change
+  is not sent again, because that could undo something set at the thermostat since.
+
 ### Programs
 The programs stored on the thermostat can be chosen in the Program selector, or as presets of the climate entity
 next to `none` (manual) and `away`. Their names come from the thermostat. A program called none, away or manual, or a

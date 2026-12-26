@@ -116,7 +116,7 @@ from homeassistant.const import (
 )
 from homeassistant.config_entries import SOURCE_IMPORT
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -126,7 +126,6 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import LennoxConfigEntry
 from .api import (
     PROGRAM_MODE_MANUAL,
-    LennoxICloudError,
     ZoneStatus,
     safe_range,
     safety_problem,
@@ -312,6 +311,8 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
             "program_schedule_mode": status.program_schedule_mode,
             "program_schedule_selection": status.program_schedule_selection,
             "schedule_name": status.schedule_name,
+            # Whether the thermostat itself has confirmed the last change.
+            "last_change": self.coordinator.change_status.get(self._zone),
             "heat_min": limits.heat_low if limits else None,
             "heat_max": limits.heat_high if limits else None,
             "cool_min": limits.cool_low if limits else None,
@@ -451,8 +452,8 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
         temperature = kwargs.get(ATTR_TEMPERATURE)
         low = kwargs.get(ATTR_TARGET_TEMP_LOW)
         high = kwargs.get(ATTR_TARGET_TEMP_HIGH)
-        async with self.coordinator.current_settings(self._zone) as status:
-            if status.away_mode:
+        async with self.coordinator.current_settings(self._zone, "temperature") as status:
+            if status is None or status.away_mode:
                 return
             heat, cool = status.heat_set_point, status.cool_set_point
 
@@ -475,21 +476,27 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
                 problem = limits.problem(heat, cool, status.op_mode)
             if problem is not None:
                 raise ServiceValidationError(f"Nothing was changed: {problem}")
-            await self._async_write(status, heat_set_point=heat, cool_set_point=cool)
+            await self.coordinator.async_write_settings(
+                status, heat_set_point=heat, cool_set_point=cool
+            )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Set new fan mode."""
-        async with self.coordinator.current_settings(self._zone) as status:
-            if status.away_mode:
+        async with self.coordinator.current_settings(self._zone, "fan") as status:
+            if status is None or status.away_mode:
                 return
-            await self._async_write(status, fan_mode=FAN_MODES.index(fan_mode))
+            await self.coordinator.async_write_settings(
+                status, fan_mode=FAN_MODES.index(fan_mode)
+            )
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new hvac operation mode."""
-        async with self.coordinator.current_settings(self._zone) as status:
-            if status.away_mode:
+        async with self.coordinator.current_settings(self._zone, "mode") as status:
+            if status is None or status.away_mode:
                 return
-            await self._async_write(status, op_mode=HVAC_MODES.index(hvac_mode))
+            await self.coordinator.async_write_settings(
+                status, op_mode=HVAC_MODES.index(hvac_mode)
+            )
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set away mode, run a program, or go to manual mode.
@@ -497,7 +504,9 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
         Choosing none while away only ends away mode, so coming home does not also
         stop the program. Choosing it again stops the program.
         """
-        async with self.coordinator.current_settings(self._zone) as status:
+        async with self.coordinator.current_settings(self._zone, "program") as status:
+            if status is None:
+                return
             if preset_mode == PRESET_AWAY:
                 await self.coordinator.async_set_away(True)
             elif preset_mode != PRESET_NONE:
@@ -506,27 +515,3 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
                 await self.coordinator.async_set_away(False)
             else:
                 await self.coordinator.async_run_manual(status)
-
-    async def _async_write(self, status: ZoneStatus, **changes: Any) -> None:
-        """Push settings to the cloud, then show them straight away.
-
-        The cloud takes up to about one poll to reflect a change, so the coordinator
-        keeps the new values on screen until a poll confirms them.
-        """
-        values = {
-            "heat_set_point": status.heat_set_point,
-            "cool_set_point": status.cool_set_point,
-            "fan_mode": status.fan_mode,
-            "op_mode": status.op_mode,
-        }
-        values.update(changes)
-        try:
-            await self.coordinator.client.async_set_tstat(
-                status.gateway_sn,
-                status.zone,
-                temperature_units=status.temperature_units,
-                **values,
-            )
-        except LennoxICloudError as err:
-            raise HomeAssistantError(f"Could not update thermostat: {err}") from err
-        self.coordinator.apply_changes([self._zone], **changes)

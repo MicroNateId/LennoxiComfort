@@ -94,7 +94,9 @@ class LennoxProgramSelect(LennoxZoneEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         """Run a program or go to manual mode."""
-        async with self.coordinator.current_settings(self._zone) as status:
+        async with self.coordinator.current_settings(self._zone, "program") as status:
+            if status is None:
+                return
             if status.away_mode:
                 # Unlike the preset, this does not show away mode, so do not end it
                 # silently: an automation could heat an empty house.
