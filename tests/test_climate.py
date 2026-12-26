@@ -59,7 +59,7 @@ def _mock_cloud(aioclient_mock, s1=None, s2=None):
                 f"{BASE}GetProgramInfo?gatewaysn={sn}&ScheduleNum={number}&TempUnit=0",
                 json={"GatewaySN": sn, "ScheduleNum": number, "Heat_Set_Point": heat,
                       "Cool_Set_Point": cool, "Fan_Mode": fan, "ReturnStatus": "SUCCESS"})
-    aioclient_mock.put(f"{BASE}SetProgramInfoNew", json={"ReturnStatus": "SUCCESS"})
+    aioclient_mock.put(f"{BASE}SetProgramInfoNew", json={"ReturnStatus": "1"})
     aioclient_mock.put(f"{BASE}SetTStatInfo", json={})
     aioclient_mock.put(f"{BASE}SetAwayModeNew?gatewaysn=TEST000001&awaymode=1", json={})
     aioclient_mock.put(f"{BASE}SetAwayModeNew?gatewaysn=TEST000001&awaymode=0", json={})

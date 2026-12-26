@@ -145,6 +145,17 @@ async def test_refused_switch_is_reported(hass, aioclient_mock, answer):
     assert hass.states.get(SELECT).state == "Winter"
 
 
+@pytest.mark.parametrize("result", ["1", 1, "SUCCESS", None])
+async def test_success_replies_are_accepted(hass, aioclient_mock, result):
+    """A real thermostat's switch was answered with 1, not SUCCESS as reads are."""
+    await _setup(hass, aioclient_mock)
+    aioclient_mock.clear_requests()
+    aioclient_mock.put(f"{BASE}SetProgramInfoNew", json={"ReturnStatus": result})
+    _mock_cloud(aioclient_mock)
+    await _preset(hass, "Summer")
+    assert hass.states.get(SELECT).state == "Summer"
+
+
 async def test_switch_made_at_the_thermostat_is_shown(hass, aioclient_mock):
     await _setup(hass, aioclient_mock)
     await _poll(hass, aioclient_mock, _zone(Program_Schedule_Selection=2), 61)

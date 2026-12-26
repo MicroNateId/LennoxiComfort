@@ -528,7 +528,8 @@ class LennoxICloudClient:
             },
         )
         result = data.get("ReturnStatus") if isinstance(data, dict) else None
-        if result not in (None, "SUCCESS"):
+        # Observed on a successful switch: 1. Reads answer SUCCESS instead.
+        if result is not None and str(result) not in ("1", "SUCCESS"):
             raise LennoxICloudError("The cloud refused the program change")
 
     async def async_set_away(self, gateway_sn: str, away: bool) -> None:
