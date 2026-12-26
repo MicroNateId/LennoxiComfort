@@ -33,6 +33,18 @@ YAML = {
 }
 
 
+# Program number -> heat, cool, fan, for the programs in the fixtures.
+PROGRAMS = {1: (66.0, 85.0, 0), 2: (50.0, 71.0, 2), 3: (55.0, 88.0, 0)}
+
+
+# The limits a real thermostat reported, in degrees F.
+LIMITS = {
+    "Heat_Set_Point_Low_Limit": 40.0, "Heat_Set_Point_High_Limit": 73.0,
+    "Cool_Set_Point_Low_Limit": 69.0, "Cool_Set_Point_High_Limit": 99.0,
+    "Heat_Cool_Dead_Band": 5.0, "ReturnStatus": "SUCCESS",
+}
+
+
 def _mock_cloud(aioclient_mock, s1=None, s2=None):
     aioclient_mock.get(f"{BASE}GetSystemsInfo?UserId=user%40example.com",
                        json=load_fixture_json("get_systems_info.json"))
@@ -40,6 +52,14 @@ def _mock_cloud(aioclient_mock, s1=None, s2=None):
                        json=s1 or load_fixture_json("get_tstat_info_list_system1.json"))
     aioclient_mock.get(f"{BASE}GetTStatInfoList?gatewaysn=TEST000002&TempUnit=0",
                        json=s2 or load_fixture_json("get_tstat_info_list_system2.json"))
+    for sn in ("TEST000001", "TEST000002"):
+        aioclient_mock.get(f"{BASE}GetGatewayInfo?gatewaysn={sn}&TempUnit=0", json=LIMITS)
+        for number, (heat, cool, fan) in PROGRAMS.items():
+            aioclient_mock.get(
+                f"{BASE}GetProgramInfo?gatewaysn={sn}&ScheduleNum={number}&TempUnit=0",
+                json={"GatewaySN": sn, "ScheduleNum": number, "Heat_Set_Point": heat,
+                      "Cool_Set_Point": cool, "Fan_Mode": fan, "ReturnStatus": "SUCCESS"})
+    aioclient_mock.put(f"{BASE}SetProgramInfoNew", json={"ReturnStatus": "SUCCESS"})
     aioclient_mock.put(f"{BASE}SetTStatInfo", json={})
     aioclient_mock.put(f"{BASE}SetAwayModeNew?gatewaysn=TEST000001&awaymode=1", json={})
     aioclient_mock.put(f"{BASE}SetAwayModeNew?gatewaysn=TEST000001&awaymode=0", json={})

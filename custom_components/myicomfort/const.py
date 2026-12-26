@@ -19,6 +19,8 @@ SERVICE_TITLES = {
 }
 
 DEFAULT_SCAN_INTERVAL = 60  # seconds
+# How often the values of every program are read, one request per program.
+PROGRAM_SCAN_INTERVAL = 900  # seconds
 MIN_SCAN_INTERVAL = 30
 MAX_SCAN_INTERVAL = 900
 # Per-zone min/max temperature carried over from YAML, keyed like CONF_ZONE_NAMES.

@@ -90,8 +90,6 @@ Change log:
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 import logging
 from typing import Any
 
@@ -118,7 +116,7 @@ from homeassistant.const import (
 )
 from homeassistant.config_entries import SOURCE_IMPORT
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -126,7 +124,13 @@ from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import LennoxConfigEntry
-from .api import LennoxICloudError, ZoneStatus
+from .api import (
+    PROGRAM_MODE_MANUAL,
+    LennoxICloudError,
+    ZoneStatus,
+    safe_range,
+    safety_problem,
+)
 from .const import (
     CONF_MAX_TEMP,
     CONF_MIN_TEMP,
@@ -256,7 +260,6 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
     _attr_supported_features = SUPPORT_FLAGS
     _attr_hvac_modes = HVAC_MODES
     _attr_fan_modes = FAN_MODES
-    _attr_preset_modes = [PRESET_NONE, PRESET_AWAY]
     _attr_has_entity_name = False
 
     def __init__(
@@ -301,6 +304,7 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
         status = self._status
         if status is None:
             return {"system_waiting": False}
+        limits = self.coordinator.limits
         return {
             "system_waiting": status.system_status == 3,
             # Diagnostics reported by the cloud
@@ -308,6 +312,10 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
             "program_schedule_mode": status.program_schedule_mode,
             "program_schedule_selection": status.program_schedule_selection,
             "schedule_name": status.schedule_name,
+            "heat_min": limits.heat_low if limits else None,
+            "heat_max": limits.heat_high if limits else None,
+            "cool_min": limits.cool_low if limits else None,
+            "cool_max": limits.cool_high if limits else None,
             # DateTime_Mark is local wall time labelled UTC; it is converted to UTC
             # using GMT_To_Local from the same response. It is unknown whether the
             # cloud adjusts GMT_To_Local for daylight saving time, so this value
@@ -323,19 +331,31 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
         status = self._status
         return TEMP_UNITS[status.temperature_units if status else 0]
 
+    def _temp_range(self) -> tuple[float, float]:
+        """Return the range of the dial.
+
+        The thermostat's own limits for the current mode. Limits set in the options
+        or imported from YAML are only used until those have been read.
+        """
+        limits, status = self.coordinator.limits, self._status
+        if limits is None or status is None:
+            low = super().min_temp if self._min_temp is None else self._min_temp
+            high = super().max_temp if self._max_temp is None else self._max_temp
+        else:
+            low, high = limits.range_for(status.op_mode)
+        if status is None:
+            return low, high
+        return safe_range(low, high, status.op_mode, status.temperature_units)
+
     @property
     def min_temp(self) -> float:
         """Return the minimum temperature."""
-        if self._min_temp is not None:
-            return self._min_temp
-        return super().min_temp
+        return self._temp_range()[0]
 
     @property
     def max_temp(self) -> float:
         """Return the maximum temperature."""
-        if self._max_temp is not None:
-            return self._max_temp
-        return super().max_temp
+        return self._temp_range()[1]
 
     @property
     def native_target_temperature(self) -> float | None:
@@ -400,12 +420,23 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
         return None
 
     @property
-    def preset_mode(self) -> str | None:
-        """Return the current preset mode."""
+    def preset_modes(self) -> list[str]:
+        """Return none (manual), away and the thermostat's own programs."""
         status = self._status
-        if status is not None and status.away_mode == 1:
+        programs = [p.name for p in status.programs] if status else []
+        return [PRESET_NONE, PRESET_AWAY, *programs]
+
+    @property
+    def preset_mode(self) -> str | None:
+        """Return away, the running program, or none in manual mode."""
+        status = self._status
+        if status is None:
+            return None
+        if status.away_mode == 1:
             return PRESET_AWAY
-        return None
+        if status.program_schedule_mode == PROGRAM_MODE_MANUAL:
+            return PRESET_NONE
+        return status.running_program
 
     @property
     def fan_mode(self) -> str | None:
@@ -420,7 +451,7 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
         temperature = kwargs.get(ATTR_TEMPERATURE)
         low = kwargs.get(ATTR_TARGET_TEMP_LOW)
         high = kwargs.get(ATTR_TARGET_TEMP_HIGH)
-        async with self._current_settings() as status:
+        async with self.coordinator.current_settings(self._zone) as status:
             if status.away_mode:
                 return
             heat, cool = status.heat_set_point, status.cool_set_point
@@ -438,56 +469,43 @@ class LennoxClimate(CoordinatorEntity[LennoxCoordinator], ClimateEntity):
                     heat = low
                 else:
                     cool = high
+            # The dial has one range, but heat and cool have limits of their own.
+            problem = safety_problem(heat, cool, status.temperature_units)
+            if problem is None and (limits := self.coordinator.limits):
+                problem = limits.problem(heat, cool, status.op_mode)
+            if problem is not None:
+                raise ServiceValidationError(f"Nothing was changed: {problem}")
             await self._async_write(status, heat_set_point=heat, cool_set_point=cool)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Set new fan mode."""
-        async with self._current_settings() as status:
+        async with self.coordinator.current_settings(self._zone) as status:
             if status.away_mode:
                 return
             await self._async_write(status, fan_mode=FAN_MODES.index(fan_mode))
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new hvac operation mode."""
-        async with self._current_settings() as status:
+        async with self.coordinator.current_settings(self._zone) as status:
             if status.away_mode:
                 return
             await self._async_write(status, op_mode=HVAC_MODES.index(hvac_mode))
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        """Set new preset mode (away on/off)."""
-        status = self._require_status()
-        away = preset_mode == PRESET_AWAY
-        try:
-            await self.coordinator.client.async_set_away(
-                self.coordinator.system.gateway_sn, away
-            )
-        except LennoxICloudError as err:
-            raise HomeAssistantError(f"Could not set away mode: {err}") from err
-        # Away mode is a property of the whole system, not of one zone.
-        self.coordinator.apply_changes(self.coordinator.data, away_mode=int(away))
+        """Set away mode, run a program, or go to manual mode.
 
-    @asynccontextmanager
-    async def _current_settings(self) -> AsyncIterator[ZoneStatus]:
-        """Read the settings afresh and keep other writes out until this one is done.
-
-        The cloud expects the full settings on every write, so writing from the last
-        poll could undo a change made at the thermostat since then.
+        Choosing none while away only ends away mode, so coming home does not also
+        stop the program. Choosing it again stops the program.
         """
-        async with self.coordinator.write_lock:
-            try:
-                await self.coordinator.async_read_before_write()
-            except LennoxICloudError as err:
-                raise HomeAssistantError(
-                    f"Nothing was changed: could not read the current settings: {err}"
-                ) from err
-            yield self._require_status()
-
-    def _require_status(self) -> ZoneStatus:
-        status = self._status
-        if status is None:
-            raise HomeAssistantError("Thermostat data is not available")
-        return status
+        async with self.coordinator.current_settings(self._zone) as status:
+            if preset_mode == PRESET_AWAY:
+                await self.coordinator.async_set_away(True)
+            elif preset_mode != PRESET_NONE:
+                await self.coordinator.async_run_program(status, preset_mode)
+            elif status.away_mode:
+                await self.coordinator.async_set_away(False)
+            else:
+                await self.coordinator.async_run_manual(status)
 
     async def _async_write(self, status: ZoneStatus, **changes: Any) -> None:
         """Push settings to the cloud, then show them straight away.
