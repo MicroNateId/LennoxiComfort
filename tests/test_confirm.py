@@ -97,11 +97,24 @@ async def test_report_from_before_the_change_arrived_is_given_time(hass, aioclie
     assert _change(hass) == "confirmed"
 
 
-async def test_silence_after_a_change_warns(hass, aioclient_mock, clock):
+async def test_silence_after_a_change_does_not_warn(hass, aioclient_mock, clock):
+    """The thermostat mostly reports when something changes, so silence is normal."""
     await _write_fan(hass, aioclient_mock)
-    clock[0] += 601
+    clock[0] += 4 * 3600
     await _poll(hass, aioclient_mock, _at(100, Fan_Mode=2), 61)
-    assert _change(hass) == "not confirmed"
+    assert _change(hass) == "waiting"
+    assert not _notes(hass)
+    await _poll(hass, aioclient_mock, _at(14500, Fan_Mode=2), 130)
+    assert _change(hass) == "confirmed"
+
+
+async def test_lost_change_warns_after_a_long_silence(hass, aioclient_mock, clock):
+    await _write_fan(hass, aioclient_mock)
+    clock[0] += 4 * 3600
+    await _poll(hass, aioclient_mock, _at(100, Fan_Mode=2), 61)
+    assert not _notes(hass)
+    await _poll(hass, aioclient_mock, _at(14500, Fan_Mode=0), 130)
+    assert _change(hass) == "not applied"
     assert len(_notes(hass)) == 1
 
 

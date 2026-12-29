@@ -56,13 +56,10 @@ WAIT_STEP = 10.0
 CONTACT_RETRIES = 2
 # How long after a change the thermostat may still report the old values.
 CHANGE_GRACE = 90.0
-# How long to wait for any report from the thermostat after a change.
-CHANGE_TIMEOUT = 600.0
 
 CHANGE_WAITING = "waiting"
 CHANGE_CONFIRMED = "confirmed"
 CHANGE_NOT_APPLIED = "not applied"
-CHANGE_NOT_CONFIRMED = "not confirmed"
 
 FIELD_NAMES = {
     "heat_set_point": "heat temperature",
@@ -283,7 +280,11 @@ class LennoxCoordinator(DataUpdateCoordinator[dict[int, ZoneStatus]]):
             self.async_update_listeners()  # the next poll sets it
 
     def _check_changes(self, zones: list[ZoneStatus]) -> None:
-        """Compare what the thermostat reports with the changes that were written."""
+        """Compare what the thermostat reports with the changes that were written.
+
+        There is no time limit: the thermostat mostly reports when something changes
+        and can be quiet for hours, so silence does not mean that a change was lost.
+        """
         for status in zones:
             change = self._changes.get(status.zone)
             if change is None or status.last_reported is None:
@@ -306,13 +307,6 @@ class LennoxCoordinator(DataUpdateCoordinator[dict[int, ZoneStatus]]):
                     f"The thermostat did not keep the last change ({', '.join(missing)}). "
                     "It may have been lost, or changed since at the thermostat or by its "
                     "program. It was not sent again.",
-                )
-            elif age >= CHANGE_TIMEOUT:
-                self._finish_change(
-                    status.zone,
-                    CHANGE_NOT_CONFIRMED,
-                    "The thermostat has not reported since the last change, so it may "
-                    "not have received it. It was not sent again.",
                 )
 
     def _finish_change(self, zone: int, outcome: str, warning: str | None) -> None:

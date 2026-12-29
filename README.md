@@ -69,8 +69,9 @@ The cloud shows a change at once, even if the thermostat never gets it. So:
 - Changes are sent at least 45 seconds apart, or as soon as the thermostat has confirmed the previous one. A newer change
   of the same kind replaces one that is still waiting.
 - The climate entity's `last_change` attribute is `waiting` until the thermostat itself reports, then `confirmed`.
-- If the thermostat reports other values after 90 seconds, or nothing for 10 minutes, a notification says so. The change
-  is not sent again, because that could undo something set at the thermostat since.
+  It mostly reports when something changes, so this can take hours if nothing does.
+- If the thermostat reports other values after 90 seconds, a notification says so. The change is not sent again, because
+  that could undo something set at the thermostat since.
 
 ### Programs
 The programs stored on the thermostat can be chosen in the Program selector, or as presets of the climate entity
